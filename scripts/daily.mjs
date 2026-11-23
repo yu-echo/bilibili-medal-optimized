@@ -7,7 +7,7 @@
  *   2. 大会员每日经验包
  *   3. 大会员积分签到
  *   4. 粉丝牌点亮（点赞，未点亮的牌子）
- *   5. 主站观看 + 分享
+ *   5. 主站观看 + 分享（分享默认关，见 SHARE 说明）
  *
  * 不做直播挂机 —— 需要连续 30~60 分钟，是 B 站风控最敏感的部分，
  * 数据中心 IP 上风险太高，挂机请留在本地浏览器。
@@ -18,6 +18,10 @@
  *   MAX_LIGHT   每次最多点亮多少枚牌子，默认 40（× DELAY_MS 2s ≈ 80 秒/账号）
  *   DELAY_MS    请求间隔毫秒，默认 2000
  *   DRY_RUN     =1 时只打印计划，不发请求
+ *   SHARE       分享视频开关，默认关。开着才跑 /x/web-interface/share/add。
+ *               这个接口对非浏览器调用普遍返回 -403「账号异常，操作失败」，
+ *               收益只有日常任务的 5 点经验，还可能给账号累积风险分，
+ *               所以默认不发。理由和旁证见 README「分享为什么默认关」。
  */
 
 import crypto from 'node:crypto';
@@ -31,6 +35,9 @@ const CFG = {
   MAX_LIGHT: Number(process.env.MAX_LIGHT || 40),
   DELAY_MS: Number(process.env.DELAY_MS || 2000),
   DRY: process.env.DRY_RUN === '1',
+  // 分享视频开关。默认关：该接口对非浏览器调用普遍 -403，收益仅 5 点经验，
+  // 且是唯一会向他人发通知的写动作，不跑更划算。要跑就 SHARE=1。
+  SHARE: process.env.SHARE === '1',
   // 推送
   PUSH_TOKEN: process.env.PUSHPLUS_TOKEN || '',
   // cookie / 状态缓存目录（Actions 里用 actions/cache 持久化）
@@ -630,7 +637,7 @@ async function taskSilver2Coin() {
 // ────────────────────────────── 5. 主站观看 + 分享 ──────────────────────────────
 
 async function taskWatchShare() {
-  log('[6/6] 主站观看 + 分享 …');
+  log(`[6/6] 主站观看${CFG.SHARE ? ' + 分享' : ''} …`);
   let item;
   try {
     const rcm = await http('https://api.bilibili.com/x/web-interface/index/top/rcmd', { referer: 'https://www.bilibili.com/' });
@@ -666,15 +673,33 @@ async function taskWatchShare() {
   }
   await sleep(CFG.DELAY_MS);
 
+  if (!CFG.SHARE) {
+    log(`  ⏭️  分享已关闭（要跑设 SHARE=1） av=${item.id}`);
+    return;
+  }
+
   try {
+    // retry: 0 —— 这是唯一会向他人发通知的写动作，失败宁可少一次也别重发。
+    // BiliBiliToolPro 对 -403 的处理也是「只请求一次、不重试」（见 README 旁证）。
     const s = await http('https://api.bilibili.com/x/web-interface/share/add', {
       method: 'POST',
       headers: FORM_HEADER,
       body: form({ aid: item.id, csrf: CFG.BILI_JCT, jsonp: 'jsonp' }),
       referer: `https://www.bilibili.com/video/av${item.id}`,
+      retry: 0,
     });
-    if (s.code === 0) { stat.ok++; log(`  ✅ 分享 av=${item.id}`); }
-    else { stat.skip++; log(`  ⏭️  分享 av=${item.id} code=${s.code} ${s.message}`); }
+    if (s.code === 0) {
+      stat.ok++;
+      log(`  ✅ 分享 av=${item.id}`);
+    } else if (s.code === -403) {
+      // -403「账号异常，操作失败」是账号级风控标记，不是网络问题：
+      // 重试只会加重标记，按跳过处理。
+      stat.skip++;
+      log(`  ⏭️  分享 av=${item.id} 被风控（-403），跳过当日分享`);
+    } else {
+      stat.skip++;
+      log(`  ⏭️  分享 av=${item.id} code=${s.code} ${s.message}`);
+    }
   } catch (e) {
     stat.fail++;
     warn('  ⚠️  分享异常:', e.message);

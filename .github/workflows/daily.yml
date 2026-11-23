@@ -109,6 +109,9 @@ jobs:
           MAX_LIGHT: ${{ inputs.max_light || '40' }}
           DELAY_MS: '2000'
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+          # 分享视频默认关：/x/web-interface/share/add 对非浏览器调用普遍 -403，
+          # 收益只有个位数经验。想开就取消注释（原因见 README「分享为什么默认关」）。
+          # SHARE: '1'
         run: node scripts/daily.mjs
 
       # 直播挂机（观看亲密度）2026-10-26 整块下线：每枚牌子至少挂 15 分钟、
