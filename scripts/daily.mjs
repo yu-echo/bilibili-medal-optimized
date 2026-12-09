@@ -349,6 +349,29 @@ async function bootstrap() {
 
 // ────────────────────────────── 1. 大会员权益 ──────────────────────────────
 
+/**
+ * 权益领取接口的「确定性失败」错误码。
+ *
+ * 这些码指的是权益本身的前置条件，账号不改变状态就永远是同一个结果 ——
+ * 属于「领不到」而不是「脚本出问题」，不该计入失败。
+ * 成熟项目（BiliBiliToolPro / BiliExper）同样领不到，它们只是不做逐项上报。
+ *
+ * 73319 等裸码（message 就是个数字）含义未确认，**故意不放进这里**：
+ * 宁可在推送里多看几行待查的，也不能把真问题当成永久跳过盖掉。
+ */
+const PERMANENT_BLOCK = new Set([
+  69825, // 淘宝账号查询异常 —— 要先绑淘宝
+  6034021, // 超大会员身份状态异常 —— 需要更高档会员
+  6034019, // 饿了么领取活动已经过期 —— 活动下线
+  -400, // 请求错误 —— 漫展票务券，网页端不支持领取
+]);
+const PERMANENT_BLOCK_HINT = {
+  69825: '需先绑定淘宝',
+  6034021: '需超大会员',
+  6034019: '活动已下线',
+  '-400': '仅 App 端可领',
+};
+
 async function taskVipPrivilege(isVip) {
   log('[2/6] 大会员权益 …');
   if (!isVip) {
@@ -413,14 +436,36 @@ async function taskVipPrivilege(isVip) {
     }
   }
 
+  // 权益列表里 recive_state=1 只说明「没领」，不代表「能领」。实测 10 项待领只有 2 项真能领，
+  // 其余 8 项的失败原因是权益自身的前置条件（要绑淘宝 / 要超大会员 / 活动已下线 / 仅 App 端），
+  // 跟脚本跑没跑通无关，重试一万次也不会变。
+  // 所以：① 永久性错误码写进缓存，7 天内不再发请求；② 首次遇到时计 skip 而非 fail，
+  // 只在日志里留痕 —— 否则推送天天挂「✗ 大会员权益：6 项失败」，看着就像脚本挂了。
+  const SKIP_TTL = 7 * 86400_000;
+  const skipPath = statePath('vipskip.json');
+  const skipMap = readJsonFile(skipPath, {}); // { "<type>": 到期时间戳 }
+  const now = Date.now();
+  let dirty = false;
+
   const pending = list.filter((x) => Number(x.recive_state) === 1);
   if (!pending.length) {
     log('  ⏭️  当前无可领权益');
     return;
   }
 
+  let cachedOut = 0;
   for (const item of pending) {
     const t = item.type;
+    const until = Number(skipMap[String(t)] || 0);
+    if (until > now) {
+      stat.skip++;
+      cachedOut++;
+      continue; // 已知领不了，不发请求
+    }
+    if (skipMap[String(t)]) {
+      delete skipMap[String(t)]; // 到期的清掉，这次重试
+      dirty = true;
+    }
     if (CFG.DRY) {
       log(`  [dry] 领取 type=${t}`);
       continue;
@@ -437,9 +482,14 @@ async function taskVipPrivilege(isVip) {
       } else if (r.code === 69801 || r.code === 69818) {
         stat.skip++;
         log(`  ⏭️  type=${t} 已领过`);
+      } else if (PERMANENT_BLOCK.has(Number(r.code))) {
+        // 前置条件不满足，不是故障：记 skip + 缓存 7 天，别天天重打
+        stat.skip++;
+        skipMap[String(t)] = now + SKIP_TTL;
+        dirty = true;
+        log(`  ⏭️  type=${t} ${r.message}（${PERMANENT_BLOCK_HINT[Number(r.code)] || '前置条件不满足'}）`);
       } else {
         stat.fail++;
-        // 69825 需绑淘宝 / 6034021 需超大会员 / 6034019 活动过期 / -400 不支持网页端
         warn(`  ⚠️  type=${t} code=${r.code} ${r.message}`);
       }
     } catch (e) {
@@ -448,6 +498,10 @@ async function taskVipPrivilege(isVip) {
     }
     await sleep(CFG.DELAY_MS);
   }
+  // 这行故意不带 emoji 前缀：pushfmt 只收 ✅/⏭️/⚠️ 开头的行为条目，
+  // 带前缀会被当成一条「跳过」塞进推送，和上面几项重复。
+  if (cachedOut) log(`  另有 ${cachedOut} 项在跳过缓存里，本轮未发请求`);
+  if (dirty) writeJsonFile(skipPath, skipMap);
 }
 
 // ────────────────────────────── 2. 大会员经验 + 积分 ──────────────────────────────
@@ -609,6 +663,14 @@ async function taskSilver2Coin() {
   if (Number(d.silver_2_coin_left) <= 0) {
     stat.skip++;
     log('  ⏭️  今日已兑换过');
+    return;
+  }
+  // 一次兑换固定消耗 700 银瓜子。余额不够时接口必返 403「银瓜子余额不足」——
+  // 那是账号侧条件，不是兑换功能坏了，发这个请求纯属白打，之前却天天记一条失败。
+  const NEED = 700;
+  if (Number(d.silver) < NEED) {
+    stat.skip++;
+    log(`  ⏭️  银瓜子 ${d.silver}，不足 ${NEED}，今天不兑换`);
     return;
   }
   if (CFG.DRY) {

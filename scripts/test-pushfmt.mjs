@@ -138,9 +138,28 @@ const burstOut = renderDigest(digestOf(burst));
 assert.equal(burstOut.length, 1, burstOut.join('\n'));
 assert.ok(burstOut[0].includes('…另 5 项'), burstOut[0]);
 
-console.log('━━━ 账号 1 ━━━');
+/* ⑬ 前置条件不满足的权益要归「跳过」，不能算失败。
+   2026-12-09：daily.mjs 把 PERMANENT_BLOCK 里的码从 fail 挪成 skip 后，
+   这里锁住渲染结果 —— 否则以后有人改日志文案（换个 emoji / 多加空格），
+   这些行会掉进 dropped，推送变成「明明领不到却什么都不说」。 */
+const cond = digestOf([
+  '[2/6] 大会员权益 …',
+  '  ⏭️  type=18 淘宝账号查询异常（需先绑定淘宝）',
+  '  ⏭️  type=20 饿了么领取活动已经过期（活动已下线）',
+  '  ⏭️  type=24 请求错误（仅 App 端可领）',
+  '  另有 1 项在跳过缓存里，本轮未发请求',
+]);
+const condOut = renderDigest(cond);
+assert.equal(condOut.length, 1, `应合并成一行跳过：\n${condOut.join('\n')}`);
+assert.ok(condOut[0].startsWith('⏭ 大会员权益：'), condOut[0]);
+assert.ok(!/type=/.test(condOut[0]), `编号要洗掉：${condOut[0]}`);
+assert.ok(condOut[0].includes('淘宝账号查询异常'), condOut[0]);
+assert.equal(cond.dropped, 1, `「另有 N 项」是过程行，应被丢弃而不是当条目：dropped=${cond.dropped}`);
+assert.ok(!condOut.some((l) => l.startsWith('✗')), `不该有失败行：\n${condOut.join('\n')}`);
+
+
 console.log(out1.join('\n'));
 console.log('━━━ 账号 2 ━━━');
 console.log(out2.join('\n'));
 console.log(`\n正文 ${bodyLen} 字`);
-console.log('✅ pushfmt 12 组断言全部通过');
+console.log('✅ pushfmt 13 组断言全部通过');
