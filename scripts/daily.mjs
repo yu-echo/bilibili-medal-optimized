@@ -38,6 +38,13 @@ const CFG = {
   // 分享视频开关。默认关：该接口对非浏览器调用普遍 -403，收益仅 5 点经验，
   // 且是唯一会向他人发通知的写动作，不跑更划算。要跑就 SHARE=1。
   SHARE: process.env.SHARE === '1',
+  // 大会员权益领取开关（type=1 B币券 等）。默认开，VIP_CLAIM=0 关掉。
+  //
+  // 2026-12-09 查明：这一块失败会返回 73319，含义是「账号存在风险，可能异地登录」，
+  // 不是脚本没写对。云主机 / Actions 每天从海外机房 IP 请求这类敏感领奖接口，
+  // 顶号久了账号就进风控，连本人用手机手动领都会失败。
+  // 从机房 IP 上暂停领取、改在常用设备手动领，是目前唯一能让风控退下去的办法。
+  VIP_CLAIM: process.env.VIP_CLAIM !== '0',
   // 推送
   PUSH_TOKEN: process.env.PUSHPLUS_TOKEN || '',
   // cookie / 状态缓存目录（Actions 里用 actions/cache 持久化）
@@ -49,7 +56,9 @@ const MIXIN_V = [46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27
   29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
   22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52];
 
-const state = { mid: 0, uname: '', buvid3: '', mixin: '' };
+// riskBlocked：本轮撞上 73319 风控后置位。一个账号一旦被标记，
+// 后面每个领奖接口都是白撞一次、风险分再加一笔，所以整轮就此收手。
+const state = { mid: 0, uname: '', buvid3: '', mixin: '', riskBlocked: false };
 const stat = { ok: 0, skip: 0, fail: 0, detail: [] };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -372,11 +381,32 @@ const PERMANENT_BLOCK_HINT = {
   '-400': '仅 App 端可领',
 };
 
+/**
+ * 73319 —— 账号风险（异地登录）。**绝不能进 PERMANENT_BLOCK。**
+ *
+ * 来源：BiliBiliToolPro 作者 KudouRan 在 issue 里查明并确认过，
+ * 「73319 表示账号存在风险，可能原因是异地登录」。
+ *
+ * 性质与上面那几个码完全不同：上面是「这项权益你永远领不到」，
+ * 这个码是「你现在整个账号都被限制了」。所以：
+ *   ✗ 不能缓存跳过 —— 风控解除后还得能领
+ *   ✗ 不能算「已领过」—— 券根本没到手
+ *   ✓ 一旦出现，本轮立刻停止所有领取，别继续往风控上加码
+ *   ✓ 推送里要说人话：去哪、怎么领
+ */
+const RISK_CODE = 73319;
+
+
 async function taskVipPrivilege(isVip) {
   log('[2/6] 大会员权益 …');
   if (!isVip) {
     stat.skip++;
     log('  ⏭️  非大会员，跳过');
+    return;
+  }
+  if (!CFG.VIP_CLAIM) {
+    stat.skip++;
+    log('  ⏭️  已关闭（VIP_CLAIM=0）：这类领奖接口对机房 IP 敏感，改在常用设备手动领');
     return;
   }
 
@@ -397,6 +427,11 @@ async function taskVipPrivilege(isVip) {
       } else if (r.code === 1) {
         stat.skip++;
         log('  ⏭️  漫画福利已领或未达条件');
+      } else if (Number(r.code) === RISK_CODE) {
+        // 漫画站和主站共用同一套账号风控，命中就别再往下试了
+        stat.fail++;
+        state.riskBlocked = true;
+        warn('  ⚠️  账号被风控（73319 异地登录风险），漫画福利同样领不了');
       } else {
         stat.fail++;
         warn(`  ⚠️  漫画福利 code=${r.code} ${r.msg || r.message}`);
@@ -409,6 +444,12 @@ async function taskVipPrivilege(isVip) {
   }
 
   // 权益列表：只看 recive_state（1=未领，2=已领）。state 字段不能当判据。
+  // 但风控状态下，所有 recive_state 都不可信（B 站会把能领的也标成不可领），
+  // 所以上面一旦命中 73319 就直接收手，别再拿这份列表做判断。
+  if (state.riskBlocked) {
+    log('  已在风控状态，跳过权益列表拉取');
+    return;
+  }
   let list = [];
   try {
     const my = await http('https://api.bilibili.com/x/vip/privilege/my', { referer: 'https://www.bilibili.com/' });
@@ -454,6 +495,7 @@ async function taskVipPrivilege(isVip) {
   }
 
   let cachedOut = 0;
+  let riskHit = false;
   for (const item of pending) {
     const t = item.type;
     const until = Number(skipMap[String(t)] || 0);
@@ -482,6 +524,17 @@ async function taskVipPrivilege(isVip) {
       } else if (r.code === 69801 || r.code === 69818) {
         stat.skip++;
         log(`  ⏭️  type=${t} 已领过`);
+      } else if (Number(r.code) === RISK_CODE) {
+        // 风控命中：整个账号被限制，不是这一项的问题。
+        // 继续往下逐项试只会加深风险标记，本轮到此为止。
+        // 注意这里**不写 skipMap** —— 那是「永久领不到」的意思，
+        // 而风控是「暂时不给领」，解除了还得能领。
+        stat.fail++;
+        riskHit = true;
+        state.riskBlocked = true;
+        warn('  ⚠️  账号被风控（73319 异地登录风险），B币券等权益暂时领不了 —— 不是脚本的问题');
+        warn('  ⚠️  改在常用手机 / 家用 WiFi 下：我的 → 我的资产 → 站内福利，手动点领取');
+        break;
       } else if (PERMANENT_BLOCK.has(Number(r.code))) {
         // 前置条件不满足，不是故障：记 skip + 缓存 7 天，别天天重打
         stat.skip++;
@@ -511,6 +564,12 @@ async function taskVipMisc(isVip) {
   if (!isVip) {
     stat.skip++;
     log('  ⏭️  非大会员，跳过');
+    return;
+  }
+  if (state.riskBlocked) {
+    // 同一个账号已经撞到 73319，这后面每个接口都是白撞
+    stat.skip++;
+    log('  ⏭️  上一环节已触发风控，本环节不再请求');
     return;
   }
   for (const [label, url] of [
@@ -774,6 +833,8 @@ async function runAccount(idx, total) {
   log(`
 ########## 账号 ${idx + 1}/${total} ##########`);
   capturing = true;
+  // 风控标记是「单账号单轮」的：账号 1 撞了 73319 不该连累账号 2
+  state.riskBlocked = false;
   try {
     const { vip } = await bootstrap();
     await taskVipPrivilege(vip);
