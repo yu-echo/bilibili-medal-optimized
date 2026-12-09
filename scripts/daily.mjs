@@ -332,7 +332,9 @@ async function bootstrap() {
     // 而且这个值只在 fingerprint 变化时重写，一旦写错就一直错着。
     authState.firstAuthDate = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
     writeJsonFile(statePath('auth.json'), authState);
-    log(`  \U0001f4dd \u65b0\u51ed\u636e\uff0c\u8ba4\u8bc1\u65e5\u671f\u8bb0\u4e3a ${authState.firstAuthDate}`);
+    // 📝 用 \u{1F4DD}，不要用 \U0001f4dd —— JS 只认小写 \u，大写的 \U 不是转义，
+    // 会原样打印成 "U0001f4dd"，日志里就是一行乱码。
+    log(`  \u{1F4DD} 新凭据，认证日期记为 ${authState.firstAuthDate}`);
   }
 
   state.mid = nav.data.mid;
